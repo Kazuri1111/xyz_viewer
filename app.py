@@ -24,7 +24,7 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 
 @app.get("/")
 def root():
-    return FileResponse("static/index.html")
+    return FileResponse("static/index_distance.html")
 
 @app.get('/favicon.ico', include_in_schema=False)
 async def favicon():
