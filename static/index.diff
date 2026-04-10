@@ -1,0 +1,288 @@
+diff --git a/static/index.html b/static/index.html
+index 1111111..2222222 100644
+--- a/static/index.html
++++ b/static/index.html
+@@ -1,6 +1,6 @@
+ <!doctype html>
+ <html lang="ja">
+ <head>
+   <meta charset="utf-8" />
+   <meta name="viewport" content="width=device-width,initial-scale=1" />
+   <title>XYZ Viewer (FastAPI + 3Dmol)</title>
+@@ -62,6 +62,23 @@
+       <div class="title">表示</div>
+       <div class="row">
+         <button id="btnBallStick">Ball+Stick</button>
+         <button id="btnStick">Stick</button>
+         <button id="btnSphere">Sphere</button>
+         <button id="btnCenter">Center</button>
+       </div>
++      <div class="row" style="margin-top:8px;">
++        <label class="row">
++          <input type="checkbox" id="fixCamera" />
++          <span class="small">Fix camera (frame切替で視点固定)</span>
++        </label>
++      </div>
++      <div class="row">
++        <label class="row">
++          <input type="checkbox" id="showAxes" checked />
++          <span class="small">Axes</span>
++        </label>
++        <label class="row">
++          <input type="checkbox" id="showAllLabels" />
++          <span class="small">Atom labels (index)</span>
++        </label>
++      </div>
+       <div class="path" id="loadedFile"></div>
+       <div class="kv">
+         <div>Frames</div><div id="nframes">-</div>
+         <div>Frame</div><div id="frameLabel">-</div>
+         <div>Energy</div><div id="energyLabel">-</div>
+         <div>Comment</div><div id="commentLabel">-</div>
+       </div>
+     </div>
+ 
++    <div class="group">
++      <div class="title">選択原子</div>
++      <div class="small">3Dビュー上の原子をクリックすると表示します。</div>
++      <div class="kv">
++        <div>Index</div><div id="selIndex">-</div>
++        <div>Element</div><div id="selElem">-</div>
++        <div>XYZ</div><div id="selXYZ">-</div>
++      </div>
++      <div class="row" style="margin-top:8px;">
++        <button id="btnClearSel">Clear</button>
++      </div>
++    </div>
++
+     <div class="group">
+       <div class="title">アニメーション</div>
+       <input type="range" id="frameSlider" min="0" max="0" value="0" step="1" />
+       <div class="row">
+         <button id="btnPlay">Play</button>
+         <button id="btnStop">Stop</button>
+         <label class="row">
+           <span class="small">Loop</span>
+           <input type="checkbox" id="loop" checked />
+         </label>
+       </div>
+       <div class="row">
+         <span class="small">Speed (ms/frame)</span>
+         <input type="number" id="speed" value="120" min="10" step="10" style="width: 100px;" />
+       </div>
+     </div>
+@@ -74,23 +91,80 @@
+ <script>
+   // ===== Viewer setup =====
+   const viewer = $3Dmol.createViewer("viewer", { backgroundColor: "white" });
+   let currentStyle = "ballstick";
+ 
++  // ===== Overlays / Selection state =====
++  let axesObj = null;
++  let allAtomLabels = [];     // label handles for "Atom labels (index)"
++  let selectedLabel = null;   // label handle for selected atom
++  let selectedSerial = null;  // selected atom serial (per current frame)
++
++  function clearLabels(arr) {
++    for (const lb of arr) viewer.removeLabel(lb);
++    arr.length = 0;
++  }
++
++  function clearSelectionUI() {
++    document.getElementById("selIndex").textContent = "-";
++    document.getElementById("selElem").textContent = "-";
++    document.getElementById("selXYZ").textContent = "-";
++  }
++
++  function clearSelection() {
++    selectedSerial = null;
++    if (selectedLabel) {
++      viewer.removeLabel(selectedLabel);
++      selectedLabel = null;
++    }
++    clearSelectionUI();
++    // 元のスタイルに戻す
++    applyStyle();
++    viewer.render();
++  }
++
+   function applyStyle() {
+     viewer.setStyle({}, {});
+     if (currentStyle === "ballstick") {
+       viewer.setStyle({}, { stick: { radius: 0.15 }, sphere: { scale: 0.25 } });
+     } else if (currentStyle === "stick") {
+       viewer.setStyle({}, { stick: { radius: 0.18 } });
+     } else if (currentStyle === "sphere") {
+       viewer.setStyle({}, { sphere: { scale: 0.33 } });
+     }
++
++    // 選択原子のハイライト（選択がある場合）
++    if (selectedSerial !== null && selectedSerial !== undefined) {
++      // serial は 3Dmol 側の通し番号（モデル追加後に一意）
++      viewer.setStyle({ serial: selectedSerial }, {
++        stick: { radius: 0.28 },
++        sphere: { scale: 0.42 }
++      });
++    }
++
+     viewer.render();
+   }
+ 
++  function updateAxes() {
++    const show = document.getElementById("showAxes").checked;
++    // 3Dmol.js: addAxes() が利用できる前提
++    // 既存の axesObj があれば削除
++    if (axesObj) {
++      // 3Dmol は removeShape を使う実装があるが、axes は removeAllShapes で消えるケースもある
++      // 安全側として removeAllShapes ではなく、axesObj が removeable な場合のみ removeShape
++      try { viewer.removeShape(axesObj); } catch (e) {}
++      axesObj = null;
++    }
++    if (show) {
++      try { axesObj = viewer.addAxes(); } catch (e) { /* addAxes がない環境では無視 */ }
++    }
++    viewer.render();
++  }
++
++  function updateAllAtomLabels() {
++    const show = document.getElementById("showAllLabels").checked;
++    clearLabels(allAtomLabels);
++    if (!show) { viewer.render(); return; }
++
++    // 現在のモデルから atoms を取得して index ラベルを付ける
++    const atoms = viewer.selectedAtoms({});
++    // atoms[i].serial は 1-based のことが多い（3Dmol 内部）
++    for (let i = 0; i < atoms.length; i++) {
++      const a = atoms[i];
++      const text = `${i + 1}${a.elem || ""}`; // index + element
++      const lb = viewer.addLabel(text, {
++        position: { x: a.x, y: a.y, z: a.z },
++        inFront: true,
++        fontSize: 10
++      });
++      allAtomLabels.push(lb);
++    }
++    viewer.render();
++  }
++
++  function enableAtomPicking() {
++    // 既存の clickable を上書き（フレーム切替のたびに呼ぶ想定）
++    viewer.setClickable({}, true, function(atom, v, event, container) {
++      // atom: {x,y,z,elem,serial,...}
++      // 選択ラベルを更新
++      if (selectedLabel) v.removeLabel(selectedLabel);
++      selectedSerial = atom.serial;
++      selectedLabel = v.addLabel(
++        `${atom.elem || ""} (sel)`,
++        { position: { x: atom.x, y: atom.y, z: atom.z }, inFront: true, fontSize: 14 }
++      );
++
++      // UI表示（index は serial と一致しない場合があるので、表示は serial と座標）
++      document.getElementById("selIndex").textContent = String(atom.serial ?? "-");
++      document.getElementById("selElem").textContent = String(atom.elem ?? "-");
++      document.getElementById("selXYZ").textContent =
++        `${atom.x.toFixed(4)}, ${atom.y.toFixed(4)}, ${atom.z.toFixed(4)}`;
++
++      applyStyle();
++    });
++  }
++
+   // ===== State =====
+   let curPath = ""; // relative to XYZ_ROOT
+   let frames = [];  // [{xyz, comment, energy, natoms}, ...]
+   let playTimer = null;
+@@ -110,6 +184,10 @@
+   const elFrameLabel = document.getElementById("frameLabel");
+   const elEnergyLabel = document.getElementById("energyLabel");
+   const elCommentLabel = document.getElementById("commentLabel");
+   const elSlider = document.getElementById("frameSlider");
+   const elLog = document.getElementById("log");
+ 
+   function log(msg) {
+     elLog.textContent = msg;
+   }
+@@ -173,6 +251,7 @@
+   function showFrame(i) {
+     if (!frames.length) return;
+     const idx = Math.max(0, Math.min(i, frames.length - 1));
+     elSlider.value = String(idx);
+ 
+     const fr = frames[idx];
++    // フレーム切替で選択はリセット（別フレームで serial が変わるため）
++    clearSelection();
+     viewer.removeAllModels();
+     viewer.addModel(fr.xyz, "xyz");
+     applyStyle();
+-    viewer.zoomTo();
++    // 軸（ONなら表示）
++    updateAxes();
++    // Atom picking (クリック選択) を有効化
++    enableAtomPicking();
++    // 全ラベル（ONなら生成）
++    updateAllAtomLabels();
++
++    // 視点固定（Fix camera）でなければ zoomTo する
++    const fixCam = document.getElementById("fixCamera").checked;
++    if (!fixCam) viewer.zoomTo();
+     viewer.render();
+ 
+     elFrameLabel.textContent = `${idx + 1} / ${frames.length}`;
+     elNframes.textContent = String(frames.length);
+     elEnergyLabel.textContent = (fr.energy === null || fr.energy === undefined) ? "-" : String(fr.energy);
+     elCommentLabel.textContent = fr.comment || "-";
+   }
+@@ -209,6 +288,7 @@
+   document.getElementById("btnReload").onclick = refreshList;
+   document.getElementById("btnUp").onclick = () => {
+     if (!curPath) return;
+     const parts = curPath.split("/").filter(Boolean);
+     parts.pop();
+     curPath = parts.join("/");
+     refreshList();
+   };
+ 
+   document.getElementById("btnBallStick").onclick = () => { currentStyle = "ballstick"; showFrame(Number(elSlider.value)); };
+   document.getElementById("btnStick").onclick = () => { currentStyle = "stick"; showFrame(Number(elSlider.value)); };
+   document.getElementById("btnSphere").onclick = () => { currentStyle = "sphere"; showFrame(Number(elSlider.value)); };
+   document.getElementById("btnCenter").onclick = () => { viewer.zoomTo(); viewer.render(); };
++
++  document.getElementById("showAxes").onchange = () => {
++    updateAxes();
++  };
++  document.getElementById("showAllLabels").onchange = () => {
++    updateAllAtomLabels();
++  };
++  document.getElementById("btnClearSel").onclick = () => {
++    clearSelection();
++  };
+ 
+   elSlider.oninput = () => {
+     stopPlay();
+     showFrame(Number(elSlider.value));
+   };
+ 
+   document.getElementById("btnPlay").onclick = () => {
+     if (!frames.length) return;
+     stopPlay();
+     const loop = document.getElementById("loop").checked;
+     const speed = Math.max(10, Number(document.getElementById("speed").value || 120));
+ 
+     playTimer = setInterval(() => {
+       const cur = Number(elSlider.value);
+       let nxt = cur + 1;
+       if (nxt >= frames.length) {
+         if (loop) nxt = 0;
+         else { stopPlay(); return; }
+       }
+       showFrame(nxt);
+     }, speed);
+   };
+ 
+   document.getElementById("btnStop").onclick = () => stopPlay();
+ 
+   // 初期化
++  clearSelectionUI();
+   refreshList();
+ </script>
+ </body>
+ </html>

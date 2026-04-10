@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>XYZ Viewer (FastAPI + 3Dmol)</title>
+
+  <!-- 3Dmol.js -->
+  <script src="https://3dmol.org/build/3Dmol-min.js"></script>
+
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    .layout { display: grid; grid-template-columns: 1fr 420px; height: 100vh; }
+    #viewer { width: 100%; height: 100%; background: #f3f5f7; }
+    .side { border-left: 1px solid #d0d7de; padding: 12px; overflow: auto; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .group { border: 1px solid #d0d7de; border-radius: 8px; padding: 10px; margin-bottom: 12px; }
+    .title { font-weight: 600; margin-bottom: 8px; }
+    .path { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: #57606a; word-break: break-all; }
+    button { padding: 6px 10px; cursor: pointer; }
+    input[type="range"] { width: 100%; }
+    .list { margin: 6px 0 0 0; padding-left: 18px; }
+    .list li { margin: 4px 0; }
+    a { color: #0969da; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .small { font-size: 12px; color: #57606a; }
+    .kv { display: grid; grid-template-columns: 110px 1fr; gap: 6px; font-size: 13px; }
+    .kv div:nth-child(odd) { color: #57606a; }
+
+    /* ===== Mobile ===== */
+    @media (max-width: 900px) {
+      .layout {
+        grid-template-columns: 1fr;
+        grid-template-rows: 60vh auto;
+        height: 100dvh;
+      }
+      #viewer { height: 60vh; min-height: 320px; }
+      .side { border-left: none; border-top: 1px solid #d0d7de; }
+    }
+  </style>
+</head>
+<body>
+<div class="layout">
+  <div id="viewer"></div>
+
+  <div class="side">
+    <!-- ===== File browser ===== -->
+    <div class="group">
+      <div class="title">接続</div>
+      <div class="row">
+        <button id="btnReload">一覧更新</button>
+        <button id="btnUp">上へ</button>
+      </div>
+      <div class="small">XYZ_ROOT 配下を閲覧</div>
+      <div class="path" id="currentPath"></div>
+      <ul class="list" id="dirList"></ul>
+      <ul class="list" id="fileList"></ul>
+    </div>
+
+    <!-- ===== Display ===== -->
+    <div class="group">
+      <div class="title">表示</div>
+      <div class="row">
+        <button id="btnBallStick">Ball+Stick</button>
+        <button id="btnStick">Stick</button>
+        <button id="btnSphere">Sphere</button>
+        <button id="btnCenter">Center</button>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <label class="row">
+          <input type="checkbox" id="fixCamera" />
+          <span class="small">Fix camera</span>
+        </label>
+      </div>
+      <div class="row">
+        <label class="row">
+          <input type="checkbox" id="showAxes" checked />
+          <span class="small">Axes</span>
+        </label>
+        <label class="row">
+          <input type="checkbox" id="showAllLabels" />
+          <span class="small">Atom labels</span>
+        </label>
+      </div>
+      <div class="path" id="loadedFile"></div>
+      <div class="kv">
+        <div>Frames</div><div id="nframes">-</div>
+        <div>Frame</div><div id="frameLabel">-</div>
+        <div>Energy</div><div id="energyLabel">-</div>
+        <div>Comment</div><div id="commentLabel">-</div>
+      </div>
+    </div>
+
+    <!-- ===== Selection ===== -->
+    <div class="group">
+      <div class="title">選択原子</div>
+      <div class="kv">
+        <div>Index</div><div id="selIndex">-</div>
+        <div>Element</div><div id="selElem">-</div>
+        <div>XYZ</div><div id="selXYZ">-</div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button id="btnClearSel">Clear</button>
+      </div>
+    </div>
+
+    <!-- ===== Measurement ===== -->
+    <div class="group">
+      <div class="title">計測（距離・角・二面角）</div>
+      <label class="row">
+        <input type="checkbox" id="measureMode" />
+        <span class="small">Measure mode</span>
+      </label>
+      <div class="row">
+        <span class="small">Type</span>
+        <select id="measureType">
+          <option value="distance">Distance (2 atoms)</option>
+          <option value="angle">Angle (3 atoms)</option>
+          <option value="dihedral">Dihedral (4 atoms)</option>
+        </select>
+      </div>
+      <div class="kv">
+        <div>Picked</div><div id="measurePicked">-</div>
+        <div>Value</div><div id="measureValue">-</div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button id="btnMeasureClear">Clear</button>
+        <button id="btnMeasurePop">Undo</button>
+      </div>
+      <div class="small">Distance: Å, Angle/Dihedral: degree</div>
+    </div>
+
+    <!-- ===== Animation ===== -->
+    <div class="group">
+      <div class="title">アニメーション</div>
+      <input type="range" id="frameSlider" min="0" max="0" value="0" />
+      <div class="row">
+        <button id="btnPlay">Play</button>
+        <button id="btnStop">Stop</button>
+        <label class="row">
+          <span class="small">Loop</span>
+          <input type="checkbox" id="loop" checked />
+        </label>
+      </div>
+      <div class="row">
+        <span class="small">Speed (ms)</span>
+        <input type="number" id="speed" value="120" min="10" step="10" style="width:100px;">
+      </div>
+    </div>
+
+    <div class="group">
+      <div class="title">ログ</div>
+      <div class="small" id="log"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ================= Viewer ================= */
+const viewer = $3Dmol.createViewer("viewer", { backgroundColor: "white" });
+let currentStyle = "ballstick";
+
+/* ===== States ===== */
+let axesObj = null;
+let allAtomLabels = [];
+let selectedLabel = null;
+let selectedSerial = null;
+let serialToIndex = new Map();
+
+let measurePicked = [];
+let measureLabels = [];
+
+/* ===== Utils ===== */
+function log(msg){ document.getElementById("log").textContent = msg; }
+function clearLabels(arr){ arr.forEach(l => viewer.removeLabel(l)); arr.length = 0; }
+
+/* ===== Selection ===== */
+function clearSelection(){
+  selectedSerial = null;
+  if (selectedLabel) viewer.removeLabel(selectedLabel);
+  selectedLabel = null;
+  document.getElementById("selIndex").textContent = "-";
+  document.getElementById("selElem").textContent = "-";
+  document.getElementById("selXYZ").textContent = "-";
+}
+
+/* ===== Measurement ===== */
+function clearMeasure(){
+  measurePicked = [];
+  clearLabels(measureLabels);
+  updateMeasureUI();
+}
+
+function requiredPickCount(){
+  return document.getElementById("measureType").value === "distance" ? 2 :
+         document.getElementById("measureType").value === "angle" ? 3 : 4;
+}
+
+function updateMeasureUI(){
+  document.getElementById("measurePicked").textContent =
+    measurePicked.map(a => `${a.index}${a.elem}`).join(" - ") || "-";
+  document.getElementById("measureValue").textContent =
+    computeMeasureValue() || "-";
+}
+
+/* ===== Math ===== */
+const vdot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const vnorm=a=>Math.sqrt(vdot(a,a));
+const vcross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const clamp=(x,l,h)=>Math.max(l,Math.min(h,x));
+
+function distance(a,b){
+  return Math.hypot(a.x-b.x,a.y-b.y,a.z-b.z);
+}
+function angleABC(a,b,c){
+  const BA=[a.x-b.x,a.y-b.y,a.z-b.z];
+  const BC=[c.x-b.x,c.y-b.y,c.z-b.z];
+  return Math.acos(clamp(vdot(BA,BC)/(vnorm(BA)*vnorm(BC)),-1,1))*180/Math.PI;
+}
+function dihedralABCD(a,b,c,d){
+  const b1=[b.x-a.x,b.y-a.y,b.z-a.z];
+  const b2=[c.x-b.x,c.y-b.y,c.z-b.z];
+  const b3=[d.x-c.x,d.y-c.y,d.z-c.z];
+  const n1=vcross(b1,b2), n2=vcross(b2,b3);
+  const b2u=b2.map(x=>x/vnorm(b2));
+  const m1=vcross(n1,b2u);
+  return Math.atan2(vdot(m1,n2),vdot(n1,n2))*180/Math.PI;
+}
+
+function computeMeasureValue(){
+  const t=document.getElementById("measureType").value;
+  if(t==="distance" && measurePicked.length===2)
+    return distance(measurePicked[0],measurePicked[1]).toFixed(4)+" Å";
+  if(t==="angle" && measurePicked.length===3)
+    return angleABC(...measurePicked).toFixed(2)+" deg";
+  if(t==="dihedral" && measurePicked.length===4)
+    return dihedralABCD(...measurePicked).toFixed(2)+" deg";
+  return null;
+}
+
+/* ===== Styles ===== */
+function applyStyle(){
+  viewer.setStyle({}, {});
+  if(currentStyle==="ballstick")
+    viewer.setStyle({}, {stick:{radius:0.15}, sphere:{scale:0.25}});
+  if(currentStyle==="stick")
+    viewer.setStyle({}, {stick:{radius:0.18}});
+  if(currentStyle==="sphere")
+    viewer.setStyle({}, {sphere:{scale:0.33}});
+
+  if(selectedSerial)
+    viewer.setStyle({serial:selectedSerial},{sphere:{scale:0.45}});
+
+  measurePicked.forEach(a=>{
+    viewer.setStyle({serial:a.serial},{sphere:{scale:0.4}});
+  });
+  viewer.render();
+}
+
+/* ===== Axes & Labels ===== */
+function updateAxes(){
+  if(axesObj) try{viewer.removeShape(axesObj);}catch(e){}
+  axesObj=null;
+  if(document.getElementById("showAxes").checked)
+    try{axesObj=viewer.addAxes();}catch(e){}
+}
+
+function updateAllAtomLabels(){
+  clearLabels(allAtomLabels);
+  serialToIndex=new Map();
+  if(!document.getElementById("showAllLabels").checked) return;
+  viewer.selectedAtoms({}).forEach((a,i)=>{
+    serialToIndex.set(a.serial,i+1);
+    allAtomLabels.push(viewer.addLabel(`${i+1}${a.elem}`,{
+      position:{x:a.x,y:a.y,z:a.z}, inFront:true, fontSize:10
+    }));
+  });
+}
+
+/* ===== Picking ===== */
+function enablePicking(){
+  viewer.setClickable({}, true, atom=>{
+    selectedSerial=atom.serial;
+    if(selectedLabel) viewer.removeLabel(selectedLabel);
+    selectedLabel=viewer.addLabel(atom.elem,{
+      position:{x:atom.x,y:atom.y,z:atom.z}, inFront:true, fontSize:14
+    });
+    document.getElementById("selIndex").textContent=serialToIndex.get(atom.serial)||atom.serial;
+    document.getElementById("selElem").textContent=atom.elem;
+    document.getElementById("selXYZ").textContent=
+      `${atom.x.toFixed(4)}, ${atom.y.toFixed(4)}, ${atom.z.toFixed(4)}`;
+
+    if(document.getElementById("measureMode").checked){
+      if(!measurePicked.some(a=>a.serial===atom.serial)){
+        measurePicked.push({
+          serial:atom.serial,
+          index:serialToIndex.get(atom.serial)||atom.serial,
+          elem:atom.elem,
+          x:atom.x,y:atom.y,z:atom.z
+        });
+        if(measurePicked.length>requiredPickCount()) measurePicked.shift();
+        clearLabels(measureLabels);
+        measurePicked.forEach((a,i)=>{
+          measureLabels.push(viewer.addLabel(
+            `${i+1}:${a.index}${a.elem}`,
+            {position:{x:a.x,y:a.y,z:a.z}, inFront:true, fontSize:12}
+          ));
+        });
+        updateMeasureUI();
+      }
+    }
+    applyStyle();
+  });
+}
+
+/* ===== Frame display ===== */
+function showFrame(i){
+  clearSelection();
+  clearMeasure();
+  viewer.removeAllModels();
+  viewer.addModel(frames[i].xyz,"xyz");
+  applyStyle();
+  updateAxes();
+  updateAllAtomLabels();
+  enablePicking();
+  if(!document.getElementById("fixCamera").checked) viewer.zoomTo();
+}
+
+/* ===== Backend ===== */
+let frames=[];
+async function apiList(p){
+  const u=new URL("/api/list",location.origin); u.searchParams.set("path",p||"");
+  return (await fetch(u)).json();
+}
+async function apiLoad(f){
+  const u=new URL("/api/load",location.origin); u.searchParams.set("file",f);
+  return (await fetch(u)).json();
+}
+
+/* ===== UI wiring ===== */
+let curPath="";
+document.getElementById("btnReload").onclick=refreshList;
+document.getElementById("btnUp").onclick=()=>{curPath=curPath.split("/").slice(0,-1).join("/");refreshList();};
+document.getElementById("btnClearSel").onclick=clearSelection;
+document.getElementById("btnMeasureClear").onclick=clearMeasure;
+document.getElementById("btnMeasurePop").onclick=()=>{measurePicked.pop();updateMeasureUI();};
+
+document.getElementById("showAxes").onchange=()=>{updateAxes();viewer.render();};
+document.getElementById("showAllLabels").onchange=()=>{updateAllAtomLabels();viewer.render();};
+
+document.getElementById("btnBallStick").onclick=()=>{currentStyle="ballstick";applyStyle();};
+document.getElementById("btnStick").onclick=()=>{currentStyle="stick";applyStyle();};
+document.getElementById("btnSphere").onclick=()=>{currentStyle="sphere";applyStyle();};
+document.getElementById("btnCenter").onclick=()=>viewer.zoomTo();
+
+async function refreshList(){
+  const d=await apiList(curPath);
+  document.getElementById("currentPath").textContent="path: "+(d.path||"(root)");
+  const dl=document.getElementById("dirList"), fl=document.getElementById("fileList");
+  dl.innerHTML=""; fl.innerHTML="";
+  d.dirs.forEach(x=>{const li=document.createElement("li");
+    li.innerHTML=`<a href="#">[DIR] ${x.name}</a>`;
+    li.onclick=e=>{e.preventDefault();curPath=x.path;refreshList();};
+    dl.appendChild(li);});
+  d.files.forEach(x=>{const li=document.createElement("li");
+    li.innerHTML=`<a href="#">${x.name}</a>`;
+    li.onclick=e=>{e.preventDefault();loadFile(x.path);};
+    fl.appendChild(li);});
+}
+
+async function loadFile(f){
+  const d=await apiLoad(f);
+  frames=d.frames||[];
+  document.getElementById("loadedFile").textContent="file: "+d.file;
+  showFrame(0);
+}
+
+refreshList();
+</script>
+</body>
+</html>
