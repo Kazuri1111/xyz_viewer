@@ -159,6 +159,7 @@
 /* ================= Viewer ================= */
 const viewer = $3Dmol.createViewer("viewer", { backgroundColor: "white" });
 let currentStyle = "ballstick";
+let playTimer = null;
 
 /* ===== States ===== */
 let axesObj = null;
@@ -173,6 +174,7 @@ let measureLabels = [];
 /* ===== Utils ===== */
 function log(msg){ document.getElementById("log").textContent = msg; }
 function clearLabels(arr){ arr.forEach(l => viewer.removeLabel(l)); arr.length = 0; }
+function requestRender(){ viewer.render(); }
 
 /* ===== Selection ===== */
 function clearSelection(){
@@ -182,6 +184,13 @@ function clearSelection(){
   document.getElementById("selIndex").textContent = "-";
   document.getElementById("selElem").textContent = "-";
   document.getElementById("selXYZ").textContent = "-";
+}
+
+function rebuildAtomIndexMap(){
+  serialToIndex = new Map();
+  viewer.selectedAtoms({}).forEach((a, i) => {
+    serialToIndex.set(a.serial, i + 1);
+  });
 }
 
 /* ===== Measurement ===== */
@@ -248,13 +257,13 @@ function applyStyle(){
   if(currentStyle==="sphere")
     viewer.setStyle({}, {sphere:{scale:0.33}});
 
-  if(selectedSerial)
+  if(selectedSerial !== null)
     viewer.setStyle({serial:selectedSerial},{sphere:{scale:0.45}});
 
   measurePicked.forEach(a=>{
     viewer.setStyle({serial:a.serial},{sphere:{scale:0.4}});
   });
-  viewer.render();
+  requestRender();
 }
 
 /* ===== Axes & Labels ===== */
@@ -267,14 +276,17 @@ function updateAxes(){
 
 function updateAllAtomLabels(){
   clearLabels(allAtomLabels);
-  serialToIndex=new Map();
-  if(!document.getElementById("showAllLabels").checked) return;
+  rebuildAtomIndexMap();
+  if(!document.getElementById("showAllLabels").checked) {
+    requestRender();
+    return;
+  }
   viewer.selectedAtoms({}).forEach((a,i)=>{
-    serialToIndex.set(a.serial,i+1);
     allAtomLabels.push(viewer.addLabel(`${i+1}${a.elem}`,{
       position:{x:a.x,y:a.y,z:a.z}, inFront:true, fontSize:10
     }));
   });
+  requestRender();
 }
 
 /* ===== Picking ===== */
@@ -285,7 +297,8 @@ function enablePicking(){
     selectedLabel=viewer.addLabel(atom.elem,{
       position:{x:atom.x,y:atom.y,z:atom.z}, inFront:true, fontSize:14
     });
-    document.getElementById("selIndex").textContent=serialToIndex.get(atom.serial)||atom.serial;
+    const index = serialToIndex.get(atom.serial) ?? ((atom.serial ?? 0) + 1);
+    document.getElementById("selIndex").textContent=index;
     document.getElementById("selElem").textContent=atom.elem;
     document.getElementById("selXYZ").textContent=
       `${atom.x.toFixed(4)}, ${atom.y.toFixed(4)}, ${atom.z.toFixed(4)}`;
@@ -294,7 +307,7 @@ function enablePicking(){
       if(!measurePicked.some(a=>a.serial===atom.serial)){
         measurePicked.push({
           serial:atom.serial,
-          index:serialToIndex.get(atom.serial)||atom.serial,
+          index,
           elem:atom.elem,
           x:atom.x,y:atom.y,z:atom.z
         });
@@ -315,26 +328,38 @@ function enablePicking(){
 
 /* ===== Frame display ===== */
 function showFrame(i){
+  if(!frames.length) return;
+  const idx = Math.max(0, Math.min(i, frames.length - 1));
   clearSelection();
   clearMeasure();
   viewer.removeAllModels();
-  viewer.addModel(frames[i].xyz,"xyz");
+  viewer.addModel(frames[idx].xyz,"xyz");
   applyStyle();
   updateAxes();
   updateAllAtomLabels();
   enablePicking();
   if(!document.getElementById("fixCamera").checked) viewer.zoomTo();
+  document.getElementById("frameSlider").value = String(idx);
+  document.getElementById("nframes").textContent = String(frames.length);
+  document.getElementById("frameLabel").textContent = `${idx + 1} / ${frames.length}`;
+  document.getElementById("energyLabel").textContent = frames[idx].energy ?? "-";
+  document.getElementById("commentLabel").textContent = frames[idx].comment || "-";
+  requestRender();
 }
 
 /* ===== Backend ===== */
 let frames=[];
 async function apiList(p){
   const u=new URL("/api/list",location.origin); u.searchParams.set("path",p||"");
-  return (await fetch(u)).json();
+  const r = await fetch(u);
+  if(!r.ok) throw new Error(await r.text());
+  return await r.json();
 }
 async function apiLoad(f){
   const u=new URL("/api/load",location.origin); u.searchParams.set("file",f);
-  return (await fetch(u)).json();
+  const r = await fetch(u);
+  if(!r.ok) throw new Error(await r.text());
+  return await r.json();
 }
 
 /* ===== UI wiring ===== */
@@ -344,35 +369,77 @@ document.getElementById("btnUp").onclick=()=>{curPath=curPath.split("/").slice(0
 document.getElementById("btnClearSel").onclick=clearSelection;
 document.getElementById("btnMeasureClear").onclick=clearMeasure;
 document.getElementById("btnMeasurePop").onclick=()=>{measurePicked.pop();updateMeasureUI();};
+document.getElementById("measureType").onchange=updateMeasureUI;
 
-document.getElementById("showAxes").onchange=()=>{updateAxes();viewer.render();};
-document.getElementById("showAllLabels").onchange=()=>{updateAllAtomLabels();viewer.render();};
+document.getElementById("showAxes").onchange=()=>{updateAxes();requestRender();};
+document.getElementById("showAllLabels").onchange=()=>{updateAllAtomLabels();};
 
 document.getElementById("btnBallStick").onclick=()=>{currentStyle="ballstick";applyStyle();};
 document.getElementById("btnStick").onclick=()=>{currentStyle="stick";applyStyle();};
 document.getElementById("btnSphere").onclick=()=>{currentStyle="sphere";applyStyle();};
 document.getElementById("btnCenter").onclick=()=>viewer.zoomTo();
+document.getElementById("frameSlider").oninput=()=>{stopPlay();showFrame(+document.getElementById("frameSlider").value);};
+document.getElementById("btnStop").onclick=stopPlay;
+document.getElementById("btnPlay").onclick=()=>{
+  if(!frames.length) return;
+  stopPlay();
+  const loop = document.getElementById("loop").checked;
+  const speed = Math.max(10, +document.getElementById("speed").value || 120);
+  playTimer = setInterval(()=>{
+    const slider = document.getElementById("frameSlider");
+    let next = (+slider.value || 0) + 1;
+    if(next >= frames.length){
+      if(loop) next = 0;
+      else return stopPlay();
+    }
+    showFrame(next);
+  }, speed);
+};
+
+function stopPlay(){
+  if(playTimer){
+    clearInterval(playTimer);
+    playTimer = null;
+  }
+}
 
 async function refreshList(){
-  const d=await apiList(curPath);
-  document.getElementById("currentPath").textContent="path: "+(d.path||"(root)");
-  const dl=document.getElementById("dirList"), fl=document.getElementById("fileList");
-  dl.innerHTML=""; fl.innerHTML="";
-  d.dirs.forEach(x=>{const li=document.createElement("li");
-    li.innerHTML=`<a href="#">[DIR] ${x.name}</a>`;
-    li.onclick=e=>{e.preventDefault();curPath=x.path;refreshList();};
-    dl.appendChild(li);});
-  d.files.forEach(x=>{const li=document.createElement("li");
-    li.innerHTML=`<a href="#">${x.name}</a>`;
-    li.onclick=e=>{e.preventDefault();loadFile(x.path);};
-    fl.appendChild(li);});
+  try{
+    log("Loading list...");
+    const d=await apiList(curPath);
+    document.getElementById("currentPath").textContent="path: "+(d.path||"(root)");
+    const dl=document.getElementById("dirList"), fl=document.getElementById("fileList");
+    dl.innerHTML=""; fl.innerHTML="";
+    d.dirs.forEach(x=>{const li=document.createElement("li");
+      li.innerHTML=`<a href="#">[DIR] ${x.name}</a>`;
+      li.onclick=e=>{e.preventDefault();curPath=x.path;refreshList();};
+      dl.appendChild(li);});
+    d.files.forEach(x=>{const li=document.createElement("li");
+      li.innerHTML=`<a href="#">${x.name}</a>`;
+      li.onclick=e=>{e.preventDefault();loadFile(x.path);};
+      fl.appendChild(li);});
+    log("Ready.");
+  }catch(e){
+    log("List error: "+e);
+  }
 }
 
 async function loadFile(f){
-  const d=await apiLoad(f);
-  frames=d.frames||[];
-  document.getElementById("loadedFile").textContent="file: "+d.file;
-  showFrame(0);
+  try{
+    log("Loading XYZ...");
+    stopPlay();
+    const d=await apiLoad(f);
+    frames=d.frames||[];
+    document.getElementById("loadedFile").textContent="file: "+d.file;
+    const slider = document.getElementById("frameSlider");
+    slider.min = "0";
+    slider.max = String(Math.max(0, frames.length - 1));
+    slider.value = "0";
+    showFrame(0);
+    log("Loaded.");
+  }catch(e){
+    log("Load error: "+e);
+  }
 }
 
 refreshList();
