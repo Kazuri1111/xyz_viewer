@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>XYZ Viewer (FastAPI + 3Dmol)</title>
+
+  <!-- 3Dmol.js CDN -->
+  <script src="/static/3Dmol-min.js"></script>
+
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    .layout { display: grid; grid-template-columns: 1fr 420px; height: 100vh; }
+    #viewer { width: 100%; height: 100%; background: #f3f5f7; }
+    .side { border-left: 1px solid #d0d7de; padding: 12px; overflow: auto; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .group { border: 1px solid #d0d7de; border-radius: 8px; padding: 10px; margin-bottom: 12px; }
+    .title { font-weight: 600; margin-bottom: 8px; }
+    .path { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: #57606a; word-break: break-all; }
+    button { padding: 6px 10px; cursor: pointer; }
+    input[type="range"] { width: 100%; }
+    .list { margin: 6px 0 0 0; padding-left: 18px; }
+    .list li { margin: 4px 0; }
+    a { color: #0969da; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .small { font-size: 12px; color: #57606a; }
+    .kv { display: grid; grid-template-columns: 100px 1fr; gap: 6px; font-size: 13px; }
+    .kv div:nth-child(odd) { color: #57606a; }
+  </style>
+</head>
+<body>
+<div class="layout">
+  <div id="viewer"></div>
+
+  <div class="side">
+    <div class="group">
+      <div class="title">接続</div>
+      <div class="row">
+        <button id="btnReload">一覧更新</button>
+        <button id="btnUp">上へ</button>
+      </div>
+      <div class="small">XYZ_ROOT 配下を閲覧します。</div>
+      <div class="path" id="currentPath"></div>
+      <ul class="list" id="dirList"></ul>
+      <ul class="list" id="fileList"></ul>
+    </div>
+
+    <div class="group">
+      <div class="title">表示</div>
+      <div class="row">
+        <button id="btnBallStick">Ball+Stick</button>
+        <button id="btnStick">Stick</button>
+        <button id="btnSphere">Sphere</button>
+        <button id="btnCenter">Center</button>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <label class="row">
+          <input type="checkbox" id="fixCamera" />
+          <span class="small">Fix camera (frame切替で視点固定)</span>
+        </label>
+      </div>
+      <div class="row">
+        <label class="row">
+          <input type="checkbox" id="showAxes" checked />
+          <span class="small">Axes</span>
+        </label>
+        <label class="row">
+          <input type="checkbox" id="showAllLabels" />
+          <span class="small">Atom labels (index)</span>
+        </label>
+      </div>
+      <div class="path" id="loadedFile"></div>
+      <div class="kv">
+        <div>Frames</div><div id="nframes">-</div>
+        <div>Frame</div><div id="frameLabel">-</div>
+        <div>Energy</div><div id="energyLabel">-</div>
+        <div>Comment</div><div id="commentLabel">-</div>
+      </div>
+    </div>
+
+    <div class="group">
+      <div class="title">選択原子</div>
+      <div class="small">3Dビュー上の原子をクリックすると表示します。</div>
+      <div class="kv">
+        <div>Index</div><div id="selIndex">-</div>
+        <div>Element</div><div id="selElem">-</div>
+        <div>XYZ</div><div id="selXYZ">-</div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button id="btnClearSel">Clear</button>
+      </div>
+    </div>
+
+    <div class="group">
+      <div class="title">アニメーション</div>
+      <input type="range" id="frameSlider" min="0" max="0" value="0" step="1" />
+      <div class="row">
+        <button id="btnPlay">Play</button>
+        <button id="btnStop">Stop</button>
+        <label class="row">
+          <span class="small">Loop</span>
+          <input type="checkbox" id="loop" checked />
+        </label>
+      </div>
+      <div class="row">
+        <span class="small">Speed (ms/frame)</span>
+        <input type="number" id="speed" value="120" min="10" step="10" style="width: 100px;" />
+      </div>
+    </div>
+
+    <div class="group">
+      <div class="title">ログ</div>
+      <div class="small" id="log"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+  // ===== Viewer setup =====
+  const viewer = $3Dmol.createViewer("viewer", { backgroundColor: "white" });
+  let currentStyle = "ballstick";
+
+  /* ===== Render batching (render一回化) ===== */
+  let renderQueued = false;
+  function requestRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    // 次のフレームで1回だけ描画
+    requestAnimationFrame(() => {
+      renderQueued = false;
+      viewer.render();
+    });
+  }
+  
+  // ===== Overlays / Selection state =====
+  let axesObj = null;
+  let allAtomLabels = [];
+  let selectedLabel = null;
+  let serialToIndex = new Map();
+
+  function clearLabels(arr) {
+    for (const lb of arr) viewer.removeLabel(lb);
+    arr.length = 0;
+  }
+
+  function clearSelectionUI() {
+    document.getElementById("selIndex").textContent = "-";
+    document.getElementById("selElem").textContent = "-";
+    document.getElementById("selXYZ").textContent = "-";
+  }
+
+  function clearSelection() {
+    if (selectedLabel) {
+      viewer.removeLabel(selectedLabel);
+      selectedLabel = null;
+    }
+    clearSelectionUI();
+    applyStyle();
+    requestRender();
+  }
+
+  function applyStyle() {
+    viewer.setStyle({}, {});
+    if (currentStyle === "ballstick") {
+      viewer.setStyle({}, { stick: { radius: 0.15 }, sphere: { scale: 0.25 } });
+    } else if (currentStyle === "stick") {
+      viewer.setStyle({}, { stick: { radius: 0.18 } });
+    } else if (currentStyle === "sphere") {
+      viewer.setStyle({}, { sphere: { scale: 0.33 } });
+    }
+    viewer.render();
+  }
+
+  function updateAxes() {
+    if (axesObj) {
+      try { viewer.removeShape(axesObj); } catch (e) {}
+      axesObj = null;
+    }
+    if (document.getElementById("showAxes").checked) {
+      try { axesObj = viewer.addAxes(); } catch (e) {}
+    }
+    requestRender();
+  }
+
+  function updateAllAtomLabels() {
+    clearLabels(allAtomLabels);
+    if (!document.getElementById("showAllLabels").checked) {
+      viewer.render();
+      return;
+    }
+    const atoms = viewer.selectedAtoms({});
+    atoms.forEach((a, i) => {
+      const lb = viewer.addLabel(`${i + 1}${a.elem || ""}`, {
+        position: { x: a.x, y: a.y, z: a.z },
+        inFront: true,
+        fontSize: 10
+      });
+      allAtomLabels.push(lb);
+    });
+    requestRender();
+  }
+
+  function enableAtomPicking() {
+    viewer.setClickable({}, true, function(atom, v) {
+      if (selectedLabel) v.removeLabel(selectedLabel);
+      selectedLabel = v.addLabel(
+        `${atom.elem || ""} (sel)`,
+        { position: { x: atom.x, y: atom.y, z: atom.z }, inFront: true, fontSize: 14 }
+      );
+      document.getElementById("selIndex").textContent = String(atom.serial ?? "-");
+      document.getElementById("selElem").textContent = String(atom.elem ?? "-");
+      document.getElementById("selXYZ").textContent =
+        `${atom.x.toFixed(4)}, ${atom.y.toFixed(4)}, ${atom.z.toFixed(4)}`;
+      applyStyle();
+    });
+  }
+
+  // ===== State =====
+  let curPath = "";
+  let frames = [];
+  let playTimer = null;
+
+  const elCurPath = document.getElementById("currentPath");
+  const elDirList = document.getElementById("dirList");
+  const elFileList = document.getElementById("fileList");
+  const elLoadedFile = document.getElementById("loadedFile");
+  const elNframes = document.getElementById("nframes");
+  const elFrameLabel = document.getElementById("frameLabel");
+  const elEnergyLabel = document.getElementById("energyLabel");
+  const elCommentLabel = document.getElementById("commentLabel");
+  const elSlider = document.getElementById("frameSlider");
+  const elLog = document.getElementById("log");
+
+  function log(msg) { elLog.textContent = msg; }
+
+  async function apiList(path) {
+    const url = new URL("/api/list", window.location.origin);
+    url.searchParams.set("path", path || "");
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(await r.text());
+    return await r.json();
+  }
+
+  async function apiLoad(file) {
+    const url = new URL("/api/load", window.location.origin);
+    url.searchParams.set("file", file);
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(await r.text());
+    return await r.json();
+  }
+
+  function renderLists(data) {
+    elCurPath.textContent = "path: " + (data.path || "(root)");
+    elDirList.innerHTML = "";
+    elFileList.innerHTML = "";
+
+    data.dirs.forEach(d => {
+      const li = document.createElement("li");
+      const a = document.createElement("a");
+      a.href = "#";
+      a.textContent = "[DIR] " + d.name;
+      a.onclick = e => { e.preventDefault(); curPath = d.path; refreshList(); };
+      li.appendChild(a);
+      elDirList.appendChild(li);
+    });
+
+    data.files.forEach(f => {
+      const li = document.createElement("li");
+      const a = document.createElement("a");
+      a.href = "#";
+      a.textContent = f.name;
+      a.onclick = async e => { e.preventDefault(); await loadFile(f.path); };
+      li.appendChild(a);
+      elFileList.appendChild(li);
+    });
+  }
+
+  async function refreshList() {
+    try {
+      log("Loading list...");
+      const data = await apiList(curPath);
+      renderLists(data);
+      log("Ready.");
+    } catch (e) {
+      log("List error: " + e);
+    }
+  }
+
+  function stopPlay() {
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+    }
+  }
+
+  function showFrame(i) {
+    if (!frames.length) return;
+    const idx = Math.max(0, Math.min(i, frames.length - 1));
+    elSlider.value = String(idx);
+
+    clearSelection();
+    viewer.removeAllModels();
+    viewer.addModel(frames[idx].xyz, "xyz");
+    applyStyle();
+    updateAxes();
+    enableAtomPicking();
+    updateAllAtomLabels();
+
+    if (!document.getElementById("fixCamera").checked) viewer.zoomTo();
+    requestRender();
+
+    elFrameLabel.textContent = `${idx + 1} / ${frames.length}`;
+    elNframes.textContent = String(frames.length);
+    elEnergyLabel.textContent = frames[idx].energy ?? "-";
+    elCommentLabel.textContent = frames[idx].comment || "-";
+  }
+
+  async function loadFile(relFile) {
+    try {
+      log("Loading XYZ...");
+      stopPlay();
+      const data = await apiLoad(relFile);
+      frames = data.frames || [];
+      elLoadedFile.textContent = "file: " + data.file;
+      elSlider.min = 0;
+      elSlider.max = Math.max(0, frames.length - 1);
+      showFrame(0);
+      log("Loaded.");
+    } catch (e) {
+      log("Load error: " + e);
+    }
+  }
+
+  document.getElementById("btnReload").onclick = refreshList;
+  document.getElementById("btnUp").onclick = () => {
+    if (!curPath) return;
+    const p = curPath.split("/").filter(Boolean);
+    p.pop();
+    curPath = p.join("/");
+    refreshList();
+  };
+
+  document.getElementById("btnBallStick").onclick = () => { currentStyle = "ballstick"; showFrame(+elSlider.value); };
+  document.getElementById("btnStick").onclick = () => { currentStyle = "stick"; showFrame(+elSlider.value); };
+  document.getElementById("btnSphere").onclick = () => { currentStyle = "sphere"; showFrame(+elSlider.value); };
+  document.getElementById("btnCenter").onclick = () => { viewer.zoomTo(); viewer.render(); };
+
+  document.getElementById("showAxes").onchange=()=>{updateAxes();};
+  document.getElementById("showAllLabels").onchange=()=>{updateAllAtomLabels();};
+  document.getElementById("btnClearSel").onclick = clearSelection;
+
+  elSlider.oninput = () => { stopPlay(); showFrame(+elSlider.value); };
+
+  document.getElementById("btnPlay").onclick = () => {
+    if (!frames.length) return;
+    stopPlay();
+    const loop = document.getElementById("loop").checked;
+    const speed = Math.max(10, +document.getElementById("speed").value || 120);
+    playTimer = setInterval(() => {
+      let nxt = +elSlider.value + 1;
+      if (nxt >= frames.length) {
+        if (loop) nxt = 0;
+        else return stopPlay();
+      }
+      showFrame(nxt);
+    }, speed);
+  };
+
+  document.getElementById("btnStop").onclick = stopPlay;
+
+  clearSelectionUI();
+  refreshList();
+</script>
+</body>
+</html>
