@@ -7,6 +7,7 @@
 
   <!-- 3Dmol.js -->
   <script src="https://3dmol.org/build/3Dmol-min.js"></script>
+  <script src="/static/modified-time.js"></script>
 
   <style>
     body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
@@ -17,10 +18,16 @@
     .group { border: 1px solid #d0d7de; border-radius: 8px; padding: 10px; margin-bottom: 12px; }
     .title { font-weight: 600; margin-bottom: 8px; }
     .path { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: #57606a; word-break: break-all; }
+    #currentPath, #loadedFile { font-size: inherit; }
     button { padding: 6px 10px; cursor: pointer; }
+    .display-controls { gap: 4px; }
+    .display-controls button { padding: 6px 8px; }
+    #btnIndex { margin-left: auto; }
+    #btnIndex[aria-pressed="true"] { background: #ddf4ff; border-color: #0969da; }
     input[type="range"] { width: 100%; }
     .list { margin: 6px 0 0 0; padding-left: 18px; }
     .list li { margin: 4px 0; }
+    .modified-time { margin-left: 8px; white-space: nowrap; }
     a { color: #0969da; text-decoration: none; }
     a:hover { text-decoration: underline; }
     .small { font-size: 12px; color: #57606a; }
@@ -48,7 +55,7 @@
     <div class="group">
       <div class="title">接続</div>
       <div class="row">
-        <button id="btnReload">一覧更新</button>
+        <button id="btnReload">リロード</button>
         <button id="btnUp">上へ</button>
       </div>
       <div class="small">XYZ_ROOT 配下を閲覧</div>
@@ -60,11 +67,12 @@
     <!-- ===== Display ===== -->
     <div class="group">
       <div class="title">表示</div>
-      <div class="row">
+      <div class="row display-controls">
         <button id="btnBallStick">Ball+Stick</button>
         <button id="btnStick">Stick</button>
         <button id="btnSphere">Sphere</button>
         <button id="btnCenter">Center</button>
+        <button id="btnIndex" aria-pressed="false" title="原子インデックスの表示切替">Index</button>
       </div>
       <div class="row" style="margin-top:8px;">
         <label class="row">
@@ -76,10 +84,6 @@
         <label class="row">
           <input type="checkbox" id="showAxes" checked />
           <span class="small">Axes</span>
-        </label>
-        <label class="row">
-          <input type="checkbox" id="showAllLabels" />
-          <span class="small">Atom labels</span>
         </label>
       </div>
       <div class="path" id="loadedFile"></div>
@@ -137,6 +141,7 @@
       <div class="row">
         <button id="btnPlay">Play</button>
         <button id="btnStop">Stop</button>
+        <button id="btnEnergyPlot">Plot Energy</button>
         <label class="row">
           <span class="small">Loop</span>
           <input type="checkbox" id="loop" checked />
@@ -165,7 +170,6 @@ let playTimer = null;
 let axesObj = null;
 let allAtomLabels = [];
 let selectedLabel = null;
-let selectedSerial = null;
 let serialToIndex = new Map();
 
 let measurePicked = [];
@@ -178,7 +182,6 @@ function requestRender(){ viewer.render(); }
 
 /* ===== Selection ===== */
 function clearSelection(){
-  selectedSerial = null;
   if (selectedLabel) viewer.removeLabel(selectedLabel);
   selectedLabel = null;
   document.getElementById("selIndex").textContent = "-";
@@ -217,6 +220,7 @@ const vdot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
 const vnorm=a=>Math.sqrt(vdot(a,a));
 const vcross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
 const clamp=(x,l,h)=>Math.max(l,Math.min(h,x));
+const HARTREE_TO_KJMOL = 2625.499638;
 
 function distance(a,b){
   return Math.hypot(a.x-b.x,a.y-b.y,a.z-b.z);
@@ -247,6 +251,169 @@ function computeMeasureValue(){
   return null;
 }
 
+/* ===== Energy plot ===== */
+function energySeries(){
+  const points = frames
+    .map((f, i) => ({step:i + 1, energy:Number(f.energy)}))
+    .filter(p => Number.isFinite(p.energy));
+  if(points.length < 2) return [];
+  const ref = points[0].energy;
+  return points.map(p => ({
+    step:p.step,
+    value:(p.energy - ref) * HARTREE_TO_KJMOL,
+    energy:p.energy
+  }));
+}
+
+function niceStep(span, count){
+  if(span <= 0) return 1;
+  const raw = span / Math.max(1, count);
+  const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+  const norm = raw / pow;
+  const nice = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
+  return nice * pow;
+}
+
+function svgText(s){
+  return String(s).replace(/[&<>"']/g, c => ({
+    "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
+  }[c]));
+}
+
+function openEnergyPlot(){
+  const data = energySeries();
+  if(data.length < 2){
+    log("Energy plot: energy values were not found in multiple frames.");
+    alert("複数フレームのエネルギー値が見つかりません。");
+    return;
+  }
+
+  const width = 760, height = 560;
+  const margin = {left:82, right:28, top:34, bottom:70};
+  const plotW = width - margin.left - margin.right;
+  const plotH = height - margin.top - margin.bottom;
+  const xMin = Math.min(...data.map(p => p.step));
+  const xMax = Math.max(...data.map(p => p.step));
+  let yMin = Math.min(...data.map(p => p.value), 0);
+  let yMax = Math.max(...data.map(p => p.value), 0);
+  if(yMin === yMax){ yMin -= 1; yMax += 1; }
+  const yPad = (yMax - yMin) * 0.06;
+  yMin -= yPad;
+  yMax += yPad;
+
+  const sx = step => margin.left + (xMax === xMin ? 0 : (step - xMin) / (xMax - xMin) * plotW);
+  const sy = value => margin.top + (yMax - value) / (yMax - yMin) * plotH;
+  const path = data.map((p, i) => `${i ? "L" : "M"} ${sx(p.step).toFixed(2)} ${sy(p.value).toFixed(2)}`).join(" ");
+
+  const xTickStep = Math.max(1, Math.ceil((xMax - xMin) / 8));
+  const xTicks = [];
+  for(let x = Math.ceil(xMin); x <= xMax; x += xTickStep) xTicks.push(x);
+  if(!xTicks.includes(xMax)) xTicks.push(xMax);
+
+  const yTickStep = niceStep(yMax - yMin, 8);
+  const yStart = Math.ceil(yMin / yTickStep) * yTickStep;
+  const yTicks = [];
+  for(let y = yStart; y <= yMax + yTickStep * 0.5; y += yTickStep) yTicks.push(y);
+
+  const currentStep = (+document.getElementById("frameSlider").value || 0) + 1;
+  const currentPoint = data.find(p => p.step === currentStep);
+  const grid = [
+    ...xTicks.map(x => `<line x1="${sx(x)}" y1="${margin.top}" x2="${sx(x)}" y2="${height - margin.bottom}" />`),
+    ...yTicks.map(y => `<line x1="${margin.left}" y1="${sy(y)}" x2="${width - margin.right}" y2="${sy(y)}" />`)
+  ].join("");
+  const labels = [
+    ...xTicks.map(x => `<text x="${sx(x)}" y="${height - margin.bottom + 24}" text-anchor="middle">${x}</text>`),
+    ...yTicks.map(y => `<text x="${margin.left - 12}" y="${sy(y) + 4}" text-anchor="end">${Math.abs(y) >= 10 ? y.toFixed(0) : y.toFixed(1)}</text>`)
+  ].join("");
+  const points = data.map(p =>
+    `<circle class="point" data-step="${p.step}" data-energy="${p.value.toFixed(3)}" cx="${sx(p.step)}" cy="${sy(p.value)}" r="4"></circle>`
+  ).join("");
+  const marker = currentPoint
+    ? `<circle class="current" cx="${sx(currentPoint.step)}" cy="${sy(currentPoint.value)}" r="6" aria-label="Current step ${currentPoint.step}"></circle>`
+    : "";
+  const file = document.getElementById("loadedFile").textContent.replace(/^file:\s*/, "") || "XYZ";
+
+  const html = `<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Energy Plot</title>
+<style>
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#24292f;background:#fff;}
+.wrap{padding:18px 22px;}
+.meta{font-size:13px;color:#57606a;margin-bottom:8px;word-break:break-all;}
+svg{max-width:100%;height:auto;}
+.grid line{stroke:#d0d7de;stroke-width:1;}
+.axis{stroke:#24292f;stroke-width:1.3;}
+.curve{fill:none;stroke:#0969da;stroke-width:2.4;}
+.point{fill:#0969da;cursor:default}
+.current{fill:#d1242f;stroke:white;stroke-width:2;}
+text{font-size:13px;fill:#24292f;}
+.label{font-size:15px;}
+.tooltip{position:fixed;z-index:9999;display:none;padding:6px 8px;background:rgba(0,0,0,0.85);color:#fff;border-radius:4px;font-size:13px;pointer-events:none;white-space:nowrap}
+</style>
+</head>
+<body>
+<div class="wrap">
+<div class="meta">${svgText(file)} / relative to first available energy</div>
+<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Energy plot">
+  <g class="grid">${grid}</g>
+  <line class="axis" x1="${margin.left}" y1="${height - margin.bottom}" x2="${width - margin.right}" y2="${height - margin.bottom}" />
+  <line class="axis" x1="${margin.left}" y1="${margin.top}" x2="${margin.left}" y2="${height - margin.bottom}" />
+  <g>${labels}</g>
+  <path class="curve" d="${path}" />
+  <g>${points}${marker}</g>
+  <text class="label" x="${width / 2}" y="${height - 24}" text-anchor="middle">Step Number</text>
+  <text class="label" x="22" y="${height / 2}" text-anchor="middle" transform="rotate(-90 22 ${height / 2})">Energy (kJ/mol)</text>
+</svg>
+</div>
+<div id="__energy_tooltip" class="tooltip" role="status" aria-hidden="true"></div>
+<script>
+(() => {
+  const tooltip = window.document.getElementById('__energy_tooltip');
+  const svg = window.document.querySelector('svg');
+  function show(evt, step, energy){
+    tooltip.style.display = 'block';
+    tooltip.setAttribute('aria-hidden','false');
+    tooltip.textContent = 'Step ' + step + ': ' + Number(energy).toFixed(3) + ' kJ/mol';
+    const x = evt.clientX + 12;
+    const y = evt.clientY + 12;
+    tooltip.style.left = x + 'px';
+    tooltip.style.top = y + 'px';
+  }
+  function hide(el){
+    tooltip.style.display = 'none';
+    tooltip.setAttribute('aria-hidden','true');
+  }
+  window.document.querySelectorAll('circle.point').forEach(c => {
+    c.addEventListener('mouseover', e => {
+      c.setAttribute('r', 6);
+      c.style.stroke = 'white';
+      c.style.strokeWidth = '1';
+      show(e, c.dataset.step, c.dataset.energy);
+    });
+    c.addEventListener('mousemove', e => show(e, c.dataset.step, c.dataset.energy));
+    c.addEventListener('mouseout', e => {
+      c.setAttribute('r', 4);
+      c.style.stroke = '';
+      hide(c);
+    });
+  });
+})();
+<\/script>
+</body>
+</html>`;
+
+  const plotWindow = window.open("", "xyz_energy_plot", "width=820,height=640");
+  if(!plotWindow){
+    alert("ポップアップがブロックされました。ブラウザでこのサイトのポップアップを許可してください。");
+    return;
+  }
+  plotWindow.document.open();
+  plotWindow.document.write(html);
+  plotWindow.document.close();
+}
+
 /* ===== Styles ===== */
 function applyStyle(){
   viewer.setStyle({}, {});
@@ -257,12 +424,6 @@ function applyStyle(){
   if(currentStyle==="sphere")
     viewer.setStyle({}, {sphere:{scale:0.33}});
 
-  if(selectedSerial !== null)
-    viewer.setStyle({serial:selectedSerial},{sphere:{scale:0.45}});
-
-  measurePicked.forEach(a=>{
-    viewer.setStyle({serial:a.serial},{sphere:{scale:0.4}});
-  });
   requestRender();
 }
 
@@ -277,12 +438,12 @@ function updateAxes(){
 function updateAllAtomLabels(){
   clearLabels(allAtomLabels);
   rebuildAtomIndexMap();
-  if(!document.getElementById("showAllLabels").checked) {
+  if(document.getElementById("btnIndex").getAttribute("aria-pressed") !== "true") {
     requestRender();
     return;
   }
   viewer.selectedAtoms({}).forEach((a,i)=>{
-    allAtomLabels.push(viewer.addLabel(`${i+1}${a.elem}`,{
+    allAtomLabels.push(viewer.addLabel(`${a.elem}${i+1}`,{
       position:{x:a.x,y:a.y,z:a.z}, inFront:true, fontSize:10
     }));
   });
@@ -292,7 +453,6 @@ function updateAllAtomLabels(){
 /* ===== Picking ===== */
 function enablePicking(){
   viewer.setClickable({}, true, atom=>{
-    selectedSerial=atom.serial;
     if(selectedLabel) viewer.removeLabel(selectedLabel);
     selectedLabel=viewer.addLabel(atom.elem,{
       position:{x:atom.x,y:atom.y,z:atom.z}, inFront:true, fontSize:14
@@ -357,14 +517,20 @@ async function apiList(p){
 }
 async function apiLoad(f){
   const u=new URL("/api/load",location.origin); u.searchParams.set("file",f);
-  const r = await fetch(u);
+  const r = await fetch(u, { cache: "no-store" });
   if(!r.ok) throw new Error(await r.text());
   return await r.json();
 }
 
 /* ===== UI wiring ===== */
 let curPath="";
-document.getElementById("btnReload").onclick=refreshList;
+let loadedFile=null;
+document.getElementById("btnReload").onclick=async()=>{
+  await Promise.all([
+    refreshList(),
+    loadedFile!==null ? loadFile(loadedFile) : Promise.resolve()
+  ]);
+};
 document.getElementById("btnUp").onclick=()=>{curPath=curPath.split("/").slice(0,-1).join("/");refreshList();};
 document.getElementById("btnClearSel").onclick=clearSelection;
 document.getElementById("btnMeasureClear").onclick=clearMeasure;
@@ -372,7 +538,11 @@ document.getElementById("btnMeasurePop").onclick=()=>{measurePicked.pop();update
 document.getElementById("measureType").onchange=updateMeasureUI;
 
 document.getElementById("showAxes").onchange=()=>{updateAxes();requestRender();};
-document.getElementById("showAllLabels").onchange=()=>{updateAllAtomLabels();};
+document.getElementById("btnIndex").onclick=()=>{
+  const button = document.getElementById("btnIndex");
+  button.setAttribute("aria-pressed", String(button.getAttribute("aria-pressed") !== "true"));
+  updateAllAtomLabels();
+};
 
 document.getElementById("btnBallStick").onclick=()=>{currentStyle="ballstick";applyStyle();};
 document.getElementById("btnStick").onclick=()=>{currentStyle="stick";applyStyle();};
@@ -380,6 +550,7 @@ document.getElementById("btnSphere").onclick=()=>{currentStyle="sphere";applySty
 document.getElementById("btnCenter").onclick=()=>viewer.zoomTo();
 document.getElementById("frameSlider").oninput=()=>{stopPlay();showFrame(+document.getElementById("frameSlider").value);};
 document.getElementById("btnStop").onclick=stopPlay;
+document.getElementById("btnEnergyPlot").onclick=openEnergyPlot;
 document.getElementById("btnPlay").onclick=()=>{
   if(!frames.length) return;
   stopPlay();
@@ -411,12 +582,18 @@ async function refreshList(){
     const dl=document.getElementById("dirList"), fl=document.getElementById("fileList");
     dl.innerHTML=""; fl.innerHTML="";
     d.dirs.forEach(x=>{const li=document.createElement("li");
-      li.innerHTML=`<a href="#">[DIR] ${x.name}</a>`;
-      li.onclick=e=>{e.preventDefault();curPath=x.path;refreshList();};
+      const a=document.createElement("a");
+      a.href="#"; a.textContent="[DIR] "+x.name;
+      a.onclick=e=>{e.preventDefault();curPath=x.path;refreshList();};
+      li.appendChild(a);
+      appendModifiedTime(li,x.mtime);
       dl.appendChild(li);});
     d.files.forEach(x=>{const li=document.createElement("li");
-      li.innerHTML=`<a href="#">${x.name}</a>`;
-      li.onclick=e=>{e.preventDefault();loadFile(x.path);};
+      const a=document.createElement("a");
+      a.href="#"; a.textContent=x.name;
+      a.onclick=e=>{e.preventDefault();loadFile(x.path);};
+      li.appendChild(a);
+      appendModifiedTime(li,x.mtime);
       fl.appendChild(li);});
     log("Ready.");
   }catch(e){
@@ -431,6 +608,7 @@ async function loadFile(f){
     const d=await apiLoad(f);
     frames=d.frames||[];
     document.getElementById("loadedFile").textContent="file: "+d.file;
+    loadedFile=d.file;
     const slider = document.getElementById("frameSlider");
     slider.min = "0";
     slider.max = String(Math.max(0, frames.length - 1));

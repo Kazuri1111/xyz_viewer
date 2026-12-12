@@ -57,7 +57,11 @@ def _parse_xyz_multiframe(text: str) -> Dict[str, Any]:
     i = 0
     frames: List[Dict[str, Any]] = []
 
-    energy_re = re.compile(r"(?i)\benergy\b\s*[:=]\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)")
+    energy_patterns = [
+        re.compile(r"(?i)\benergy\b\s*[:=]\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)"),
+        re.compile(r"(?i)\bscf\s+done\b\s*[:=]?\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)"),
+        re.compile(r"([+-]?\d+(?:\.\d+)?)$")
+    ]
 
     while i < len(lines):
         # 空行スキップ
@@ -86,8 +90,12 @@ def _parse_xyz_multiframe(text: str) -> Dict[str, Any]:
         i += n
 
         # コメントからエネルギー抽出（できる場合のみ）
-        m = energy_re.search(comment)
-        energy = float(m.group(1)) if m else None
+        energy = None
+        for pattern in energy_patterns:
+            m = pattern.search(comment)
+            if m:
+                energy = float(m.group(1))
+                break
 
         frames.append(
             {
@@ -125,13 +133,47 @@ def list_xyz(path: str = Query("", description="XYZ_ROOT からの相対ディ�
     files = []
 
     for p in sorted(dir_path.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+        # ルート外へのリンクや、走査中に削除された項目は一覧に含めない。
+        try:
+            p.resolve().relative_to(XYZ_ROOT)
+            mtime = p.stat().st_mtime
+        except (OSError, ValueError, RuntimeError):
+            continue
         if p.is_dir():
-            dirs.append({"name": p.name, "path": str(p.relative_to(XYZ_ROOT))})
+            dirs.append({"name": p.name, "path": str(p.relative_to(XYZ_ROOT)),
+                         "mtime": _latest_mtime(p, mtime)})
         else:
             if p.suffix.lower() in ALLOWED_EXT:
-                files.append({"name": p.name, "path": str(p.relative_to(XYZ_ROOT))})
+                files.append({"name": p.name, "path": str(p.relative_to(XYZ_ROOT)),
+                              "mtime": mtime})
 
     return {"root": str(XYZ_ROOT), "path": rel, "dirs": dirs, "files": files}
+
+
+def _latest_mtime(directory: Path, latest: float) -> float:
+    """配下の全ファイル・ディレクトリの mtime の最大値（秒）を返す。
+
+    シンボリックリンクは追跡せず、循環やルート外への走査を避ける。
+    読み取れない項目・走査中に削除された項目はスキップする。
+    キャッシュせず、一覧取得のたびにファイル内容の更新も確認する。
+    """
+    pending = [directory]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        latest = max(latest, entry.stat(follow_symlinks=False).st_mtime)
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return latest
 
 
 @app.get("/api/load")
