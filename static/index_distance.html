@@ -7,6 +7,7 @@
 
   <!-- 3Dmol.js -->
   <script src="https://3dmol.org/build/3Dmol-min.js"></script>
+  <script src="/static/modified-time.js"></script>
 
   <style>
     body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
@@ -17,10 +18,16 @@
     .group { border: 1px solid #d0d7de; border-radius: 8px; padding: 10px; margin-bottom: 12px; }
     .title { font-weight: 600; margin-bottom: 8px; }
     .path { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: #57606a; word-break: break-all; }
+    #currentPath, #loadedFile { font-size: inherit; }
     button { padding: 6px 10px; cursor: pointer; }
+    .display-controls { gap: 4px; }
+    .display-controls button { padding: 6px 8px; }
+    #btnIndex { margin-left: auto; }
+    #btnIndex[aria-pressed="true"] { background: #ddf4ff; border-color: #0969da; }
     input[type="range"] { width: 100%; }
     .list { margin: 6px 0 0 0; padding-left: 18px; }
     .list li { margin: 4px 0; }
+    .modified-time { margin-left: 8px; white-space: nowrap; }
     a { color: #0969da; text-decoration: none; }
     a:hover { text-decoration: underline; }
     .small { font-size: 12px; color: #57606a; }
@@ -48,7 +55,7 @@
     <div class="group">
       <div class="title">接続</div>
       <div class="row">
-        <button id="btnReload">一覧更新</button>
+        <button id="btnReload">リロード</button>
         <button id="btnUp">上へ</button>
       </div>
       <div class="small">XYZ_ROOT 配下を閲覧</div>
@@ -60,11 +67,12 @@
     <!-- ===== Display ===== -->
     <div class="group">
       <div class="title">表示</div>
-      <div class="row">
+      <div class="row display-controls">
         <button id="btnBallStick">Ball+Stick</button>
         <button id="btnStick">Stick</button>
         <button id="btnSphere">Sphere</button>
         <button id="btnCenter">Center</button>
+        <button id="btnIndex" aria-pressed="false" title="原子インデックスの表示切替">Index</button>
       </div>
       <div class="row" style="margin-top:8px;">
         <label class="row">
@@ -76,10 +84,6 @@
         <label class="row">
           <input type="checkbox" id="showAxes" checked />
           <span class="small">Axes</span>
-        </label>
-        <label class="row">
-          <input type="checkbox" id="showAllLabels" />
-          <span class="small">Atom labels</span>
         </label>
       </div>
       <div class="path" id="loadedFile"></div>
@@ -420,9 +424,6 @@ function applyStyle(){
   if(currentStyle==="sphere")
     viewer.setStyle({}, {sphere:{scale:0.33}});
 
-  measurePicked.forEach(a=>{
-    viewer.setStyle({serial:a.serial},{sphere:{scale:0.4}});
-  });
   requestRender();
 }
 
@@ -437,12 +438,12 @@ function updateAxes(){
 function updateAllAtomLabels(){
   clearLabels(allAtomLabels);
   rebuildAtomIndexMap();
-  if(!document.getElementById("showAllLabels").checked) {
+  if(document.getElementById("btnIndex").getAttribute("aria-pressed") !== "true") {
     requestRender();
     return;
   }
   viewer.selectedAtoms({}).forEach((a,i)=>{
-    allAtomLabels.push(viewer.addLabel(`${i+1}${a.elem}`,{
+    allAtomLabels.push(viewer.addLabel(`${a.elem}${i+1}`,{
       position:{x:a.x,y:a.y,z:a.z}, inFront:true, fontSize:10
     }));
   });
@@ -516,14 +517,20 @@ async function apiList(p){
 }
 async function apiLoad(f){
   const u=new URL("/api/load",location.origin); u.searchParams.set("file",f);
-  const r = await fetch(u);
+  const r = await fetch(u, { cache: "no-store" });
   if(!r.ok) throw new Error(await r.text());
   return await r.json();
 }
 
 /* ===== UI wiring ===== */
 let curPath="";
-document.getElementById("btnReload").onclick=refreshList;
+let loadedFile=null;
+document.getElementById("btnReload").onclick=async()=>{
+  await Promise.all([
+    refreshList(),
+    loadedFile!==null ? loadFile(loadedFile) : Promise.resolve()
+  ]);
+};
 document.getElementById("btnUp").onclick=()=>{curPath=curPath.split("/").slice(0,-1).join("/");refreshList();};
 document.getElementById("btnClearSel").onclick=clearSelection;
 document.getElementById("btnMeasureClear").onclick=clearMeasure;
@@ -531,7 +538,11 @@ document.getElementById("btnMeasurePop").onclick=()=>{measurePicked.pop();update
 document.getElementById("measureType").onchange=updateMeasureUI;
 
 document.getElementById("showAxes").onchange=()=>{updateAxes();requestRender();};
-document.getElementById("showAllLabels").onchange=()=>{updateAllAtomLabels();};
+document.getElementById("btnIndex").onclick=()=>{
+  const button = document.getElementById("btnIndex");
+  button.setAttribute("aria-pressed", String(button.getAttribute("aria-pressed") !== "true"));
+  updateAllAtomLabels();
+};
 
 document.getElementById("btnBallStick").onclick=()=>{currentStyle="ballstick";applyStyle();};
 document.getElementById("btnStick").onclick=()=>{currentStyle="stick";applyStyle();};
@@ -571,12 +582,18 @@ async function refreshList(){
     const dl=document.getElementById("dirList"), fl=document.getElementById("fileList");
     dl.innerHTML=""; fl.innerHTML="";
     d.dirs.forEach(x=>{const li=document.createElement("li");
-      li.innerHTML=`<a href="#">[DIR] ${x.name}</a>`;
-      li.onclick=e=>{e.preventDefault();curPath=x.path;refreshList();};
+      const a=document.createElement("a");
+      a.href="#"; a.textContent="[DIR] "+x.name;
+      a.onclick=e=>{e.preventDefault();curPath=x.path;refreshList();};
+      li.appendChild(a);
+      appendModifiedTime(li,x.mtime);
       dl.appendChild(li);});
     d.files.forEach(x=>{const li=document.createElement("li");
-      li.innerHTML=`<a href="#">${x.name}</a>`;
-      li.onclick=e=>{e.preventDefault();loadFile(x.path);};
+      const a=document.createElement("a");
+      a.href="#"; a.textContent=x.name;
+      a.onclick=e=>{e.preventDefault();loadFile(x.path);};
+      li.appendChild(a);
+      appendModifiedTime(li,x.mtime);
       fl.appendChild(li);});
     log("Ready.");
   }catch(e){
@@ -591,6 +608,7 @@ async function loadFile(f){
     const d=await apiLoad(f);
     frames=d.frames||[];
     document.getElementById("loadedFile").textContent="file: "+d.file;
+    loadedFile=d.file;
     const slider = document.getElementById("frameSlider");
     slider.min = "0";
     slider.max = String(Math.max(0, frames.length - 1));

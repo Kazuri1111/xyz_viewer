@@ -7,6 +7,7 @@
 
   <!-- 3Dmol.js CDN -->
   <script src="/static/3Dmol-min.js"></script>
+  <script src="/static/modified-time.js"></script>
 
   <style>
     body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
@@ -17,10 +18,16 @@
     .group { border: 1px solid #d0d7de; border-radius: 8px; padding: 10px; margin-bottom: 12px; }
     .title { font-weight: 600; margin-bottom: 8px; }
     .path { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: #57606a; word-break: break-all; }
+    #currentPath, #loadedFile { font-size: inherit; }
     button { padding: 6px 10px; cursor: pointer; }
+    .display-controls { gap: 4px; }
+    .display-controls button { padding: 6px 8px; }
+    #btnIndex { margin-left: auto; }
+    #btnIndex[aria-pressed="true"] { background: #ddf4ff; border-color: #0969da; }
     input[type="range"] { width: 100%; }
     .list { margin: 6px 0 0 0; padding-left: 18px; }
     .list li { margin: 4px 0; }
+    .modified-time { margin-left: 8px; white-space: nowrap; }
     a { color: #0969da; text-decoration: none; }
     a:hover { text-decoration: underline; }
     .small { font-size: 12px; color: #57606a; }
@@ -36,7 +43,7 @@
     <div class="group">
       <div class="title">接続</div>
       <div class="row">
-        <button id="btnReload">一覧更新</button>
+        <button id="btnReload">リロード</button>
         <button id="btnUp">上へ</button>
       </div>
       <div class="small">XYZ_ROOT 配下を閲覧します。</div>
@@ -47,11 +54,12 @@
 
     <div class="group">
       <div class="title">表示</div>
-      <div class="row">
+      <div class="row display-controls">
         <button id="btnBallStick">Ball+Stick</button>
         <button id="btnStick">Stick</button>
         <button id="btnSphere">Sphere</button>
         <button id="btnCenter">Center</button>
+        <button id="btnIndex" aria-pressed="false" title="原子インデックスの表示切替">Index</button>
       </div>
       <div class="row" style="margin-top:8px;">
         <label class="row">
@@ -63,10 +71,6 @@
         <label class="row">
           <input type="checkbox" id="showAxes" checked />
           <span class="small">Axes</span>
-        </label>
-        <label class="row">
-          <input type="checkbox" id="showAllLabels" />
-          <span class="small">Atom labels (index)</span>
         </label>
       </div>
       <div class="path" id="loadedFile"></div>
@@ -184,13 +188,13 @@
 
   function updateAllAtomLabels() {
     clearLabels(allAtomLabels);
-    if (!document.getElementById("showAllLabels").checked) {
+    if (document.getElementById("btnIndex").getAttribute("aria-pressed") !== "true") {
       viewer.render();
       return;
     }
     const atoms = viewer.selectedAtoms({});
     atoms.forEach((a, i) => {
-      const lb = viewer.addLabel(`${i + 1}${a.elem || ""}`, {
+      const lb = viewer.addLabel(`${a.elem || ""}${i + 1}`, {
         position: { x: a.x, y: a.y, z: a.z },
         inFront: true,
         fontSize: 10
@@ -217,6 +221,7 @@
 
   // ===== State =====
   let curPath = "";
+  let loadedFile = null;
   let frames = [];
   let playTimer = null;
 
@@ -244,7 +249,7 @@
   async function apiLoad(file) {
     const url = new URL("/api/load", window.location.origin);
     url.searchParams.set("file", file);
-    const r = await fetch(url);
+    const r = await fetch(url, { cache: "no-store" });
     if (!r.ok) throw new Error(await r.text());
     return await r.json();
   }
@@ -261,6 +266,7 @@
       a.textContent = "[DIR] " + d.name;
       a.onclick = e => { e.preventDefault(); curPath = d.path; refreshList(); };
       li.appendChild(a);
+      appendModifiedTime(li, d.mtime);
       elDirList.appendChild(li);
     });
 
@@ -271,6 +277,7 @@
       a.textContent = f.name;
       a.onclick = async e => { e.preventDefault(); await loadFile(f.path); };
       li.appendChild(a);
+      appendModifiedTime(li, f.mtime);
       elFileList.appendChild(li);
     });
   }
@@ -322,6 +329,7 @@
       const data = await apiLoad(relFile);
       frames = data.frames || [];
       elLoadedFile.textContent = "file: " + data.file;
+      loadedFile = data.file;
       elSlider.min = 0;
       elSlider.max = Math.max(0, frames.length - 1);
       showFrame(0);
@@ -331,7 +339,12 @@
     }
   }
 
-  document.getElementById("btnReload").onclick = refreshList;
+  document.getElementById("btnReload").onclick = async () => {
+    await Promise.all([
+      refreshList(),
+      loadedFile !== null ? loadFile(loadedFile) : Promise.resolve()
+    ]);
+  };
   document.getElementById("btnUp").onclick = () => {
     if (!curPath) return;
     const p = curPath.split("/").filter(Boolean);
@@ -346,7 +359,11 @@
   document.getElementById("btnCenter").onclick = () => { viewer.zoomTo(); viewer.render(); };
 
   document.getElementById("showAxes").onchange=()=>{updateAxes();};
-  document.getElementById("showAllLabels").onchange=()=>{updateAllAtomLabels();};
+  document.getElementById("btnIndex").onclick=()=>{
+  const button = document.getElementById("btnIndex");
+  button.setAttribute("aria-pressed", String(button.getAttribute("aria-pressed") !== "true"));
+  updateAllAtomLabels();
+};
   document.getElementById("btnClearSel").onclick = clearSelection;
 
   elSlider.oninput = () => { stopPlay(); showFrame(+elSlider.value); };
